@@ -507,12 +507,13 @@ class Move:
                 if GameStateManager.would_be_in_check_at(p, real_end):
                     raise IllegalMoveError("Move would put the king in check!")
             else:
+                # Any other piece: the move must not leave our own king attacked.  This covers
+                # both "king is in check, so resolve it" and "piece is pinned to the king".
                 for piece in ChessBoard.get_pieces(self.player_color.strip()):
-                    if isinstance(piece, King) and GameStateManager.is_in_check(piece):
-                        # King is in check: this move has to resolve it
-                        if not GameStateManager.would_be_in_check_after(piece, self):
-                            return valid
-                        raise IllegalMoveError("King is in check!")
+                    if isinstance(piece, King):
+                        if GameStateManager.would_be_in_check_after(piece, self):
+                            raise IllegalMoveError("Move would leave the king in check!")
+                        break
             return valid
 
         except IllegalMoveError as ex:
@@ -603,7 +604,24 @@ class GameStateManager:
     wants_to_passant = False
     wants_to_castle = False
     castle_with: List[Optional[Piece]] = [None, None]
-    active_gui = None            # set by the UI; needs a checkmate_popup(winner_color) method
+    active_gui = None            # needs a checkmate_popup(winner_color) method (the server uses this too)
+    turn = WHITE                 # whose turn it is; the server flips it after every accepted move
+
+    @staticmethod
+    def switch_turn() -> str:
+        GameStateManager.turn = BLACK if GameStateManager.turn == WHITE else WHITE
+        return GameStateManager.turn
+
+    @staticmethod
+    def reset() -> "ChessBoard":
+        """Start a fresh game: new board, clear en passant/castling flags, White to move."""
+        GameStateManager.where_passant = None
+        GameStateManager.there_is_passant = False
+        GameStateManager.wants_to_passant = False
+        GameStateManager.wants_to_castle = False
+        GameStateManager.castle_with = [None, None]
+        GameStateManager.turn = WHITE
+        return ChessBoard()
 
     # --- en passant / castling bookkeeping ---------------------------------
     @staticmethod
@@ -745,6 +763,19 @@ class GameStateManager:
                                 continue
                             if Move.from_squares(p.location, pot, p.color).check_valid_move():
                                 return False
+        return True
+
+    @staticmethod
+    def is_stalemate(color: str) -> bool:
+        """`color` is NOT in check but has no legal move at all."""
+        pieces = ChessBoard.get_pieces(color)
+        for k in pieces:
+            if isinstance(k, King) and GameStateManager.is_in_check(k):
+                return False
+        for p in pieces:
+            for move in p.get_valid_moves(None, p.location):
+                if move.check_valid_move():
+                    return False
         return True
 
     @staticmethod
