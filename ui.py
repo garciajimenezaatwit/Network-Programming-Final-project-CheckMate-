@@ -6,6 +6,7 @@ from pathlib import Path
 from tkinter import messagebox
 
 from engine import ChessBoard, GameStateManager, Move, Pawn
+from network import DEFAULT_PORT, NetworkManager, get_local_ip
 
 try:                                   # Pillow gives smooth image scaling
     from PIL import Image, ImageTk
@@ -13,7 +14,7 @@ try:                                   # Pillow gives smooth image scaling
 except ImportError:                    # fall back to text glyphs
     Image = ImageTk = None
 
-PORT = 1234
+PORT = DEFAULT_PORT
 SQUARE_SIZE = 75
 IMAGE_SIZE = 65
 IMAGE_DIR = Path(__file__).resolve().parent / "images"
@@ -34,49 +35,64 @@ class ConnectionUI:
     def __init__(self, root: tk.Tk):
         self.root = root
         self._events: "queue.Queue[tuple]" = queue.Queue()
-        self.nm = None   # TODO: replace with your network.py object, e.g. NetworkManager()
+        self.nm = NetworkManager()
+        self.game = None
 
         root.title("CheckMate Online")
-        root.geometry("350x220")
+        root.geometry("350x240")
         self.frame = tk.Frame(root)
         self.frame.pack(expand=True, fill="both", padx=20, pady=10)
 
         tk.Label(self.frame, text="Enter Host IP (Join only):").pack(pady=(5, 0))
         self.ip_var = tk.StringVar(value="127.0.0.1")
         tk.Entry(self.frame, textvariable=self.ip_var, justify="center").pack(fill="x", pady=4)
-        tk.Button(self.frame, text=f"Host Game (Port {PORT})", command=self._host).pack(fill="x", pady=2)
-        tk.Button(self.frame, text="Join Friend", command=self._join).pack(fill="x", pady=2)
-        self.status = tk.Label(self.frame, text="", fg="gray30")
+        self.host_btn = tk.Button(self.frame, text=f"Host Game (Port {PORT})", command=self._host)
+        self.host_btn.pack(fill="x", pady=2)
+        self.join_btn = tk.Button(self.frame, text="Join Friend", command=self._join)
+        self.join_btn.pack(fill="x", pady=2)
+        self.status = tk.Label(self.frame, text="", fg="gray30", wraplength=300)
         self.status.pack(pady=4)
 
         root.protocol("WM_DELETE_WINDOW", root.destroy)
         self._poll()
 
+    def _set_busy(self, busy: bool) -> None:
+        state = "disabled" if busy else "normal"
+        self.host_btn.config(state=state)
+        self.join_btn.config(state=state)
+
     # Network calls block, so they run on a worker thread and report back through a queue
     # (Tk widgets must only be touched from the main thread).
     def _host(self) -> None:
-        self.status.config(text=f"Waiting for opponent on port {PORT}...")
+        self._set_busy(True)
+        self.status.config(text=f"Waiting for opponent on port {PORT}...\n"
+                                f"Your friend should join: {get_local_ip()}")
 
         def work():
             try:
-                self.nm.start_as_host(PORT)
-                self._events.put(("start", True))
+                # Starts a server process on this machine, joins it, and blocks until a
+                # second player connects.  The server decides who is White.
+                is_white = self.nm.start_as_host(PORT)
+                self._events.put(("start", is_white))
             except Exception as exc:
                 print(exc)
-                self._events.put(("error", f"Port {PORT} is busy."))
+                self.nm.close()
+                self._events.put(("error", f"Could not host on port {PORT}.\n{exc}"))
         threading.Thread(target=work, daemon=True).start()
 
     def _join(self) -> None:
         ip = self.ip_var.get().strip()
+        self._set_busy(True)
         self.status.config(text=f"Connecting to {ip}...")
 
         def work():
             try:
-                self.nm.start_as_guest(ip, PORT)
-                self._events.put(("start", False))
+                is_white = self.nm.start_as_guest(ip, PORT)
+                self._events.put(("start", is_white))
             except Exception as exc:
                 print(exc)
-                self._events.put(("error", "Could not connect."))
+                self.nm.close()
+                self._events.put(("error", f"Could not connect to {ip}.\n{exc}"))
         threading.Thread(target=work, daemon=True).start()
 
     def _poll(self) -> None:
@@ -89,6 +105,7 @@ class ConnectionUI:
                     self._start_game(event[1])
                     return
                 self.status.config(text="")
+                self._set_busy(False)
                 messagebox.showinfo("CheckMate", event[1], parent=self.root)
         except queue.Empty:
             pass
@@ -96,8 +113,8 @@ class ConnectionUI:
 
     def _start_game(self, is_white: bool) -> None:
         self.frame.destroy()
-        board = ChessBoard()
-        GameStateManager.active_gui = GUI(self.root, board, self.nm, is_white)
+        board = GameStateManager.reset()          # fresh board + flags for this game
+        self.game = GUI(self.root, board, self.nm, is_white)
 
 
 # --------------------------------------------------------------------------
@@ -108,8 +125,9 @@ class GUI:
         self.root = root
         self.board = board
         self.nm = nm
-        self.my_turn = is_white
         self.color = "White" if is_white else "Black"
+        self.turn = "White"                  # whose turn it is, as reported by the server
+        self.awaiting_server = False         # True between sending a move and the server's reply
         self.selected = None                 # (row, col) of the selected piece
         self._closed = False
         self._incoming: "queue.Queue" = queue.Queue()
@@ -117,7 +135,7 @@ class GUI:
 
         self._preload_images()
 
-        root.title(f"CheckMate - {self.color}")
+        self._update_title()
         size = SQUARE_SIZE * 8
         root.geometry(f"{size}x{size}")
         root.resizable(False, False)
@@ -126,9 +144,17 @@ class GUI:
         self.canvas.bind("<Button-1>", self._on_click)
         self._draw()
 
-        if self.nm is not None:
-            self._start_listening()
-            self._poll_incoming()
+        self._start_listening()
+        self._poll_incoming()
+
+    def _is_my_turn(self) -> bool:
+        return self.turn == self.color and not self.awaiting_server
+
+    def _update_title(self) -> None:
+        if self._closed:
+            return
+        status = "your turn" if self._is_my_turn() else "opponent's turn"
+        self.root.title(f"CheckMate - {self.color} ({status})")
 
     # --- images -------------------------------------------------------------
     def _preload_images(self) -> None:
@@ -178,7 +204,7 @@ class GUI:
     # --- input --------------------------------------------------------------
     def _on_click(self, event) -> None:
         r, f = event.y // SQUARE_SIZE, event.x // SQUARE_SIZE
-        if not self.my_turn or not (0 <= r < 8 and 0 <= f < 8):
+        if not self._is_my_turn() or not (0 <= r < 8 and 0 <= f < 8):
             return
 
         if self.selected is None:
@@ -191,15 +217,21 @@ class GUI:
             move = Move.from_squares(start_sq, ChessBoard.get_square(r, f), self.color)
             self.selected = None
 
+            # Quick local check so obviously illegal clicks give instant feedback; the server
+            # re-validates everything and has the final say.
             if move.check_valid_move():
                 if isinstance(start_sq.piece, Pawn) and r in (0, 7):
                     move.promotion_type = self._prompt_promotion()
 
-                self.my_turn = False
-                if self.nm is not None:
+                # Don't touch the board yet: the move is applied when the server broadcasts it.
+                self.awaiting_server = True
+                try:
                     self.nm.send_move(move)
-
-                self._apply_move_locally(move)
+                except OSError:
+                    self.awaiting_server = False
+                    self._connection_lost()
+                    return
+                self._update_title()
         if not self._closed:
             self._draw()
 
@@ -219,42 +251,82 @@ class GUI:
         self.root.wait_window(dialog)
         return choice.get()
 
-    # --- applying moves -----------------------------------------------------
-    def _apply_move_locally(self, move: Move) -> None:
-        move.execute_move()          # may end the game via checkmate_popup()
-        if not self._closed:
-            self._draw()
-
     # --- network ------------------------------------------------------------
     def _start_listening(self) -> None:
         def listen():
             try:
                 while True:
-                    self._incoming.put(self.nm.receive_move())
+                    self._incoming.put(self.nm.receive())
             except Exception:
-                print("Network connection closed.")
+                self._incoming.put({"type": "connection_lost"})
         threading.Thread(target=listen, daemon=True).start()
 
     def _poll_incoming(self) -> None:
         if self._closed:
             return
         try:
-            while True:
-                self._apply_move_locally(self._incoming.get_nowait())
-                self.my_turn = True
+            while not self._closed:
+                self._handle_message(self._incoming.get_nowait())
         except queue.Empty:
             pass
         if not self._closed:
             self.root.after(50, self._poll_incoming)
 
+    def _handle_message(self, msg: dict) -> None:
+        kind = msg.get("type")
+        if kind == "move":
+            # The server has validated this move; apply it (our own moves arrive this way too).
+            try:
+                move = Move.from_dict(msg["move"])
+            except (KeyError, TypeError, ValueError):
+                print("Ignoring malformed move from server:", msg)
+                return
+            move.execute_move()
+            self.awaiting_server = False
+            self.turn = msg.get("turn", self.turn)
+            self._draw()
+            self._update_title()
+        elif kind == "error":
+            self.awaiting_server = False
+            self._update_title()
+            messagebox.showwarning("CheckMate", msg.get("message", "The server rejected that."),
+                                   parent=self.root)
+        elif kind == "game_over":
+            self._game_over(msg)
+        elif kind == "connection_lost":
+            self._connection_lost()
+
     # --- game over ----------------------------------------------------------
-    def checkmate_popup(self, winner_color: str) -> None:
-        messagebox.showinfo("Checkmate", f"GAME OVER! {winner_color} Won!", parent=self.root)
+    def _game_over(self, msg: dict) -> None:
+        result = msg.get("result")
+        if result == "checkmate":
+            title, text = "Checkmate", f"GAME OVER! {msg.get('winner')} Won!"
+        elif result == "stalemate":
+            title, text = "Stalemate", "GAME OVER! Stalemate - the game is a draw."
+        elif result == "disconnect":
+            title, text = "Opponent left", "Your opponent disconnected. You win!"
+        else:
+            title, text = "Game over", "GAME OVER!"
+        self._draw()
+        self.root.update_idletasks()          # show the final position behind the dialog
+        messagebox.showinfo(title, text, parent=self.root)
+        self._finish()
+
+    def _connection_lost(self) -> None:
+        if self._closed:
+            return
+        messagebox.showerror("CheckMate", "Lost connection to the server.", parent=self.root)
+        self._finish()
+
+    def _finish(self) -> None:
         self._closed = True
         self.root.destroy()
 
 
 if __name__ == "__main__":
     root = tk.Tk()
-    ConnectionUI(root)
-    root.mainloop()
+    app = ConnectionUI(root)
+    try:
+        root.mainloop()
+    finally:
+        app.nm.close()        # also stops the server process if we were hosting
